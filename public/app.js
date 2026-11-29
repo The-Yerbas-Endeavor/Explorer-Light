@@ -2843,4 +2843,69 @@ window.addEventListener('yerbas-layout-theme-change', () => {
   route();
 });
 
-route();
+
+const PAGE_REFRESH_MS = 2 * 60 * 1000;
+const refreshStorageKey = 'yerbas-explorer-refresh';
+let lastPageRefresh = Date.now();
+
+function pageRefreshFields() {
+  return [...document.querySelectorAll('#search-input, #app input, #app select, #app textarea')];
+}
+
+function restorePageRefresh() {
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(refreshStorageKey) || 'null');
+    sessionStorage.removeItem(refreshStorageKey);
+  } catch { return; }
+  if (!saved || saved.url !== location.href || Date.now() - saved.time > 10 * PAGE_REFRESH_MS) return;
+  if (saved.range) {
+    app.querySelector('[data-reference-range="' + saved.range + '"]')?.click();
+  }
+  const fields = pageRefreshFields();
+  for (const field of saved.fields || []) {
+    const control = fields[field.index];
+    if (!control || control.tagName !== field.tag || control.type !== field.type) continue;
+    if (control.type === 'file' || control.type === 'password') continue;
+    if (control.type === 'checkbox' || control.type === 'radio') {
+      control.checked = field.checked;
+    } else if (control.tagName !== 'SELECT' || [...control.options].some(option => option.value === field.value)) {
+      control.value = field.value;
+    }
+    if (control.id !== 'search-input') control.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  [...app.querySelectorAll('details')].forEach((details, index) => {
+    details.open = Boolean(saved.details?.[index]);
+  });
+  requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(saved.x, saved.y)));
+}
+
+function refreshExplorerPage() {
+  if (document.hidden || Date.now() - lastPageRefresh < PAGE_REFRESH_MS) return;
+  lastPageRefresh = Date.now();
+  try {
+    sessionStorage.setItem(refreshStorageKey, JSON.stringify({
+      url: location.href,
+      time: Date.now(),
+      x: window.scrollX,
+      y: window.scrollY,
+      range: app.querySelector('[data-reference-range][aria-pressed="true"]')?.dataset.referenceRange,
+      fields: pageRefreshFields().map((control, index) => ({
+        index,
+        tag: control.tagName,
+        type: control.type,
+        value: control.type === 'password' || control.type === 'file' ? '' : control.value,
+        checked: control.checked
+      })),
+      details: [...app.querySelectorAll('details')].map(details => details.open)
+    }));
+  } catch { /* Refresh also works when browser storage is disabled. */ }
+  location.reload();
+}
+
+setInterval(refreshExplorerPage, PAGE_REFRESH_MS);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshExplorerPage();
+});
+
+route().then(restorePageRefresh);
