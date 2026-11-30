@@ -19,7 +19,19 @@ function esc(value) {
     .replaceAll("'", '&#039;');
 }
 
+const pageApiPaths = new Set();
+let refreshResponses = null;
+let pageGeneration = 0;
+let disposeMap = null;
+let mapSvgPromise = null;
+
 async function api(path) {
+  if (!path.startsWith('/api/search')) pageApiPaths.add(path);
+  if (refreshResponses?.has(path)) return refreshResponses.get(path);
+  return requestPageData(path);
+}
+
+async function requestPageData(path) {
   const response = await fetch(path, { headers: { accept: 'application/json' } });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -317,6 +329,7 @@ function panelHeading(index, eyebrow, title, meta = '') {
 }
 
 function renderLoading(label) {
+  if (refreshResponses) return;
   app.innerHTML =
     '<section class="loading-card">' +
       '<span class="loading-scan" aria-hidden="true"></span>' +
@@ -2144,12 +2157,14 @@ async function renderNetworkMap() {
 
   const [data, mapSvg] = await Promise.all([
     api('/api/network-map?view=' + encodeURIComponent(view)),
-    fetch('/world-map.svg?v=20261026-1').then(response => response.ok ? response.text() : '').catch(() => '')
+    (mapSvgPromise ||= fetch('/world-map.svg?v=20261026-1').then(response => response.ok ? response.text() : '').catch(() => ''))
   ]);
 
   setRpcState('online', 'Core online');
   document.title = 'Network Map · Yerbas Explorer';
 
+  disposeMap?.();
+  disposeMap = null;
   const allItems = Array.isArray(data.items) ? data.items : [];
   let searchQuery = (params.get('q') || '').slice(0, 200);
   let countryFilter = params.get('country') || '';
@@ -2308,8 +2323,10 @@ async function renderNetworkMap() {
     if (touring) pauseTour();
     else { touring = true; detail.classList.add('hidden'); updateTourButton(); startTour(); }
   });
-  document.addEventListener('visibilitychange', () => { if (canvas.isConnected) startTour(); });
-  reducedMotion.addEventListener('change', () => { if (reducedMotion.matches) pauseTour(); });
+  const onMapVisibility = () => { if (canvas.isConnected) startTour(); };
+  const onReducedMotion = () => { if (reducedMotion.matches) pauseTour(); };
+  document.addEventListener('visibilitychange', onMapVisibility);
+  reducedMotion.addEventListener('change', onReducedMotion);
 
 
   function clampMapView() {
@@ -2585,6 +2602,13 @@ async function renderNetworkMap() {
   canvas?.addEventListener('pointerup', finishMapDrag);
   canvas?.addEventListener('pointercancel', finishMapDrag);
   window.addEventListener('resize', applyMapView, { passive: true });
+  disposeMap = () => {
+    observer.disconnect();
+    if (tourFrame !== null) cancelAnimationFrame(tourFrame);
+    document.removeEventListener('visibilitychange', onMapVisibility);
+    reducedMotion.removeEventListener('change', onReducedMotion);
+    window.removeEventListener('resize', applyMapView);
+  };
 
   updateStatButtons();
   renderMapPins();
@@ -2733,7 +2757,8 @@ async function renderRewards() {
   } catch(error) { target.textContent = 'Payout lookup unavailable: ' + error.message; }
 }
 
-async function route() {
+async function route(background = false) {
+  if (!background) { pageGeneration++; pageApiPaths.clear(); }
   const section = location.pathname.split('/')[1];
   const activeSection = ({ block: 'blocks', tx: 'transactions', address: 'addresses', asset: 'assets', rewards: 'smartnodes' })[section] || section;
   document.querySelectorAll('.header-link').forEach(link => {
@@ -2801,6 +2826,7 @@ async function route() {
 
     return await renderHome();
   } catch (error) {
+    if (background) throw error;
     setRpcState('offline', 'Core unavailable');
     app.innerHTML =
       '<section class="error-card">' +
@@ -2845,67 +2871,80 @@ window.addEventListener('yerbas-layout-theme-change', () => {
 
 
 const PAGE_REFRESH_MS = 2 * 60 * 1000;
-const refreshStorageKey = 'yerbas-explorer-refresh';
 let lastPageRefresh = Date.now();
+let refreshingPage = false;
 
 function pageRefreshFields() {
-  return [...document.querySelectorAll('#search-input, #app input, #app select, #app textarea')];
+  return [...app.querySelectorAll('input, select, textarea')];
 }
 
-function restorePageRefresh() {
-  let saved;
-  try {
-    saved = JSON.parse(sessionStorage.getItem(refreshStorageKey) || 'null');
-    sessionStorage.removeItem(refreshStorageKey);
-  } catch { return; }
-  if (!saved || saved.url !== location.href || Date.now() - saved.time > 10 * PAGE_REFRESH_MS) return;
-  if (saved.range) {
-    app.querySelector('[data-reference-range="' + saved.range + '"]')?.click();
-  }
+function capturePageRefresh() {
+  return {
+    x: window.scrollX,
+    y: window.scrollY,
+    range: app.querySelector('[data-reference-range][aria-pressed="true"]')?.dataset.referenceRange,
+    fields: pageRefreshFields().map((control, index) => ({
+      index, tag: control.tagName, type: control.type,
+      value: control.type === 'password' || control.type === 'file' ? '' : control.value,
+      checked: control.checked
+    })),
+    details: [...app.querySelectorAll('details')].map(details => details.open)
+  };
+}
+
+function restorePageRefresh(saved) {
+  if (saved.range) app.querySelector('[data-reference-range="' + saved.range + '"]')?.click();
   const fields = pageRefreshFields();
-  for (const field of saved.fields || []) {
+  for (const field of saved.fields) {
     const control = fields[field.index];
     if (!control || control.tagName !== field.tag || control.type !== field.type) continue;
     if (control.type === 'file' || control.type === 'password') continue;
-    if (control.type === 'checkbox' || control.type === 'radio') {
-      control.checked = field.checked;
-    } else if (control.tagName !== 'SELECT' || [...control.options].some(option => option.value === field.value)) {
+    if (control.type === 'checkbox' || control.type === 'radio') control.checked = field.checked;
+    else if (control.tagName !== 'SELECT' || [...control.options].some(option => option.value === field.value)) {
       control.value = field.value;
     }
-    if (control.id !== 'search-input') control.dispatchEvent(new Event('change', { bubbles: true }));
+    control.dispatchEvent(new Event('change', { bubbles: true }));
   }
-  [...app.querySelectorAll('details')].forEach((details, index) => {
-    details.open = Boolean(saved.details?.[index]);
-  });
-  requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(saved.x, saved.y)));
+  [...app.querySelectorAll('details')].forEach((details, index) => { details.open = Boolean(saved.details[index]); });
+  window.scrollTo(saved.x, saved.y);
 }
 
-function refreshExplorerPage() {
-  if (document.hidden || Date.now() - lastPageRefresh < PAGE_REFRESH_MS) return;
-  lastPageRefresh = Date.now();
+async function refreshExplorerPage() {
+  if (refreshingPage || document.hidden || Date.now() - lastPageRefresh < PAGE_REFRESH_MS) return;
+  // Let keyboard users finish inspecting controls and map users finish their tour.
+  if (app.contains(document.activeElement) || app.querySelector('#map-tour-toggle[aria-pressed="true"]')) return;
+  if (!pageApiPaths.size || app.querySelector('.loading-card')) return;
+  refreshingPage = true;
+  const generation = pageGeneration;
+  const url = location.href;
   try {
-    sessionStorage.setItem(refreshStorageKey, JSON.stringify({
-      url: location.href,
-      time: Date.now(),
-      x: window.scrollX,
-      y: window.scrollY,
-      range: app.querySelector('[data-reference-range][aria-pressed="true"]')?.dataset.referenceRange,
-      fields: pageRefreshFields().map((control, index) => ({
-        index,
-        tag: control.tagName,
-        type: control.type,
-        value: control.type === 'password' || control.type === 'file' ? '' : control.value,
-        checked: control.checked
-      })),
-      details: [...app.querySelectorAll('details')].map(details => details.open)
-    }));
-  } catch { /* Refresh also works when browser storage is disabled. */ }
-  location.reload();
+    // Keep the current page intact while every required response arrives.
+    const responses = await Promise.all([...pageApiPaths].map(async path => [path, await requestPageData(path)]));
+    if (generation !== pageGeneration || url !== location.href || document.hidden || app.contains(document.activeElement)) return;
+    const saved = capturePageRefresh();
+    const previousNodes = [...app.childNodes];
+    const previousTitle = document.title;
+    refreshResponses = new Map(responses);
+    try {
+      await route(true);
+      restorePageRefresh(saved);
+    } catch {
+      app.replaceChildren(...previousNodes);
+      document.title = previousTitle;
+      window.scrollTo(saved.x, saved.y);
+    } finally {
+      refreshResponses = null;
+    }
+  } catch { /* Keep the last successful page visible during a temporary outage. */ }
+  finally {
+    lastPageRefresh = Date.now();
+    refreshingPage = false;
+  }
 }
 
-setInterval(refreshExplorerPage, PAGE_REFRESH_MS);
+setInterval(refreshExplorerPage, 5000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshExplorerPage();
 });
 
-route().then(restorePageRefresh);
+route();
