@@ -1001,7 +1001,7 @@ async function renderHome() {
   const telemetry = telemetryRail([
     { label: 'CHAIN TIP', value: number(status.blocks), note: status.chain || 'mainnet' },
     { label: 'DIFFICULTY', value: number(status.difficulty, 6), note: 'network target' },
-    { label: 'PEERS', value: number(status.network?.connections), note: 'connected' },
+    { label: 'CONNECTIONS', value: number(status.network?.connections), note: 'live node sessions' },
     { label: 'MEMPOOL', value: number(status.mempool?.transactions), note: bytes(status.mempool?.bytes) },
     { label: 'AVG YERB USDT', renderValue: () => marketAverageValue(market), note: market?.sourceCount ? number(market.sourceCount) + (market.sourceCount === 1 ? ' exchange · USDT' : ' exchanges · USDT') : 'market unavailable' },
     { label: 'MARKET CAP', renderValue: () => marketCapValue(market, false), note: 'USDT estimate' }
@@ -2184,7 +2184,7 @@ async function renderNetworkMap() {
   const statDefinitions = [
     ['Total nodes', stats.totalNodes, 'all'],
     ['Countries', stats.countries, 'countries'],
-    [view === 'peers' ? 'Connected' : 'Active', stats.reachable, 'reachable'],
+    [view === 'peers' ? 'Peer IPs' : 'Active', stats.reachable, 'reachable'],
     ['Offline', stats.offline, 'offline'],
     ['PoSe banned', stats.poseBanned, 'pose-banned'],
     ['Mapped', stats.plotted, 'plotted'],
@@ -2229,7 +2229,7 @@ async function renderNetworkMap() {
       '<label>Country<select id="map-country"><option value="">All countries</option>' + countryOptions + '</select></label>' +
       '<button type="button" id="map-clear">Clear filters</button>' +
       '<a class="map-refresh" href="/node-map?view=' + view + '">Refresh snapshot</a>' +
-      '<span class="map-updated">Updated ' + esc(data.generatedAt ? new Date(data.generatedAt).toLocaleString() : 'time unavailable') + '</span>' +
+      '<span class="map-updated">Updated ' + esc(data.generatedAt ? new Date(data.generatedAt).toLocaleString() : 'time unavailable') + (view === 'peers' ? ' · refreshes every 12 hours' : '') + '</span>' +
     '</form>' +
     '<div class="network-map-workspace"><section class="panel network-map-panel">' +
       '<div id="network-map-canvas" class="network-map-canvas" tabindex="0" role="region" aria-label="Interactive node map. Plus and minus zoom; arrow keys pan; zero resets.">' +
@@ -2715,13 +2715,18 @@ function networkTrendChart(items, field, title, format) {
 async function renderNetworkHealth() {
   renderLoading('Reading network observations');
   const days = [1,7,30].includes(Number(new URLSearchParams(location.search).get('days'))) ? Number(new URLSearchParams(location.search).get('days')) : 7;
-  const [history, peers] = await Promise.all([api('/api/network-history?days=' + days), api('/api/peers')]);
+  const [history, snapshot] = await Promise.all([api('/api/network-history?days=' + days), api('/api/v1/network/peers')]);
+  const peers = [...new Map(snapshot.items.map(peer => {
+    const host = peer.address?.startsWith('[') ? peer.address.slice(0, peer.address.indexOf(']') + 1) : peer.address?.split(':')[0];
+    return [host || peer.address, peer];
+  })).values()];
   document.title = 'Network health · Yerbas Explorer'; setRpcState('online', 'Core online');
   app.innerHTML = ledgerHeader('NETWORK', 'Network health', 'Observed hashrate, difficulty and current peer connections', '<a href="/node-map">GEOGRAPHIC MAP</a>') +
     '<nav class="rail-pagination"><a href="/network?days=1">24 hours</a><a href="/network?days=7">7 days</a><a href="/network?days=30">30 days</a></nav>' +
     '<p>' + number(history.items.length) + ' observations · sampled every five minutes · gaps remain visible · ' + days + '-day window</p>' +
     '<div class="network-chart-grid">' + networkTrendChart(history.items, 'hashrate', 'Estimated network hashrate', hashRate) + networkTrendChart(history.items, 'difficulty', 'Difficulty', value => number(value, 8)) + '</div>' +
-    railHeading('CONNECTION TOOLS', 'Current peers', number(peers.length) + ' connected · not a list of all reachable nodes') +
+    railHeading('CONNECTION TOOLS', 'Peer snapshot', number(peers.length) + ' distinct IPs · ' + number(snapshot.count) + ' connections') +
+    '<p>Updated ' + esc(new Date(snapshot.asOf).toLocaleString()) + ' · refreshes every 12 hours.</p>' +
     '<p>Copy an addnode command for your own node. Inbound peers may use temporary source ports; commands are offered only for outbound peers.</p>' +
     peers.map(peer => '<div class="peer-tools-row"><code>' + esc(peer.address) + '</code><span>' + esc(peer.subversion || 'Unknown version') + ' · protocol ' + number(peer.version) + '</span>' +
       '<span>' + (peer.inbound ? 'Inbound' : 'Outbound') + '</span>' + (!peer.inbound ? copyButton('addnode "' + peer.address + '" onetry', 'addnode command') : '') + '</div>').join('');

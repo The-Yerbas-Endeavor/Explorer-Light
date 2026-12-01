@@ -25,6 +25,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, 'public');
 const rpc = new YerbasRpc(config.rpc);
 const cached = createTimedCache();
+const cachedPeerSnapshot = createTimedCache(1);
+const PEER_REFRESH_MS = 12 * 60 * 60 * 1000;
 const receivedAddresses = [...new Set((process.env.ADDRESS_UTXO_ONLY || '').split(',').map(value => value.trim()).filter(value => /^[A-Za-z0-9]{20,64}$/.test(value)))].slice(0, 16);
 const addressReceived = new AddressReceived(process.env.ADDRESS_RECEIVED_DIR || '/var/lib/yerbas-explorer-light/address-received');
 const networkGeoCache = new Map();
@@ -953,9 +955,11 @@ function mapNodeStatus(node, view) {
 async function networkMapData(view) {
   const normalizedView = view === 'peers' ? 'peers' : 'smartnodes';
   let nodes;
+  let snapshot = null;
 
   if (normalizedView === 'peers') {
-    const peers = await cached('network-map:peers', 15000, currentPeers);
+    snapshot = await peerSnapshot();
+    const peers = [...new Map(snapshot.items.map(peer => [serviceHost(peer.address) || peer.address, peer])).values()];
     nodes = peers.map((peer) => ({
       id: peer.address,
       service: peer.address,
@@ -1005,7 +1009,8 @@ async function networkMapData(view) {
 
   return {
     view: normalizedView,
-    generatedAt: new Date().toISOString(),
+    generatedAt: snapshot?.asOf || new Date().toISOString(),
+    ...(snapshot ? { refreshIntervalSeconds: snapshot.refreshIntervalSeconds, connectionCount: snapshot.count } : {}),
     approximate: true,
     source: normalizedView === 'peers'
       ? 'Yerbas Core getpeerinfo'
@@ -1028,7 +1033,24 @@ async function networkMapData(view) {
   };
 }
 
+async function peerSnapshot() {
+  return cachedPeerSnapshot('snapshot', PEER_REFRESH_MS, async () => {
+    const items = await loadCurrentPeers();
+    return {
+      asOf: new Date().toISOString(),
+      refreshIntervalSeconds: PEER_REFRESH_MS / 1000,
+      count: items.length,
+      uniqueIpCount: new Set(items.map(peer => serviceHost(peer.address)).filter(Boolean)).size,
+      items
+    };
+  });
+}
+
 async function currentPeers() {
+  return (await peerSnapshot()).items;
+}
+
+async function loadCurrentPeers() {
   const peers = await rpc.call('getpeerinfo');
   if (!Array.isArray(peers)) return [];
 
@@ -2540,12 +2562,11 @@ async function handlePublicApi(req, res, url) {
   }
 
   if (path === '/api/v1/network/peers') {
-    const peers = await cached('api:peers', 15000, currentPeers);
+    const snapshot = await peerSnapshot();
     return sendJson(res, 200, {
-      count: peers.length,
-      current: true,
-      note: 'Current peers reported by Yerbas Core; no historical/geolocation database is used.',
-      items: peers
+      ...snapshot,
+      current: false,
+      note: 'Yerbas Core connection snapshot, refreshed every 12 hours. Multiple connections can share an IP address.'
     });
   }
 
@@ -2675,7 +2696,7 @@ async function handlePublicApi(req, res, url) {
   }
 
   if (path === '/ext/getnetworkpeers') {
-    return sendJson(res, 200, await cached('legacy:peers', 15000, currentPeers));
+    return sendJson(res, 200, await currentPeers());
   }
 
   if (path === '/ext/getbasicstats') {
@@ -2929,7 +2950,7 @@ async function handleApi(req, res, url) {
     const items = (await networkHistory.read()).filter(row => row.time >= since);
     return sendJson(res, 200, { days, intervalSeconds: 300, items });
   }
-  if (url.pathname === '/api/peers') return sendJson(res, 200, await cached('connection-tools-peers', 15000, currentPeers));
+  if (url.pathname === '/api/peers') return sendJson(res, 200, await currentPeers());
   if (url.pathname === '/api/movement') {
     const minimum = url.searchParams.get('minimum') || '1000';
     if (!/^\d{1,12}(?:\.\d{1,8})?$/.test(minimum)) return sendJson(res, 400, { error: 'Invalid minimum amount.' });
