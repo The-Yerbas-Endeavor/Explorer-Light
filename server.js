@@ -1312,10 +1312,9 @@ function recordMarketHistorySnapshot(markets, now = Math.floor(Date.now() / 1000
       let changed = false;
 
       const observations = [...(Array.isArray(markets) ? markets : [])];
-      const referenceExchanges = ['nestex', 'gatevia', 'neoxex', 'filodex'];
+      const referenceExchanges = ['nestex', 'gatevia', 'filodex', 'spotex'];
       for (const [key, exchanges] of [
-        ['yerb-reference-four', referenceExchanges],
-        ['yerb-reference-five', [...referenceExchanges, 'spotex']]
+        ['yerb-reference-active-four', referenceExchanges]
       ]) {
         const reference = marketReferenceSummary(observations.filter(market => exchanges.includes(market?.exchange)));
         if (exchanges.every(exchange => reference.sources.some(source => source.exchange === exchange))) {
@@ -1631,7 +1630,8 @@ async function gateviaUsdtHistory() {
   const saved = await persistedMarketHistoryEntries('gatevia');
   const references = [
     ...await persistedMarketHistoryEntries('yerb-reference-four'),
-    ...await persistedMarketHistoryEntries('yerb-reference-five')
+    ...await persistedMarketHistoryEntries('yerb-reference-five'),
+    ...await persistedMarketHistoryEntries('yerb-reference-active-four')
   ];
   let trades = [];
   try {
@@ -1665,43 +1665,21 @@ async function gateviaUsdtHistory() {
   };
 }
 
-async function fourExchangeHistory(markets) {
-  const saved = await persistedMarketHistoryEntries('yerb-reference-four');
-  const window = marketHistoryWindow();
-  let conversion = [];
-  try {
-    const payload = await cached('market:gatevia:doge-usdt:reference-history', MARKET_HISTORY_CACHE_MS, () =>
-      gateviaMarketFetchJson('public/markets/DOGE_USDT/k-line?period=1440&time_from=' +
-        window.start + '&time_to=' + window.now, 'k-line:DOGE_USDT:1440:' + window.start));
-    conversion = Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : []);
-  } catch { /* Keep the directly observed four-exchange averages. */ }
-  const dogeByDay = new Map(conversion.map(row => [
-    marketDayStart(marketEpochSeconds(Array.isArray(row) ? row[0] : row?.timestamp)),
-    marketNumber(Array.isArray(row) ? row[4] : row?.close)
-  ]));
-  const exchangeNames = new Map([['nestex', 'NestEx'], ['gatevia', 'Gatevia'], ['neoxex', 'NeoxEX'], ['filodex', 'FiloDex']]);
-  const historyByExchange = [...exchangeNames.keys()].map(exchange =>
-    new Map((markets.find(market => market.exchange === exchange)?.history7d?.points || [])
-      .filter(point => point.observed && point.price > 0).map(point => [point.timestamp, point.price])));
-  const backfill = [];
-  for (let day = window.start; day < window.today; day += MARKET_HISTORY_DAY_SECONDS) {
-    if (saved.some(row => marketDayStart(row.timestamp) === day)) continue;
-    const prices = historyByExchange.map(history => history.get(day));
-    const doge = dogeByDay.get(day);
-    if (!(doge > 0) || !prices.every(price => price > 0)) continue;
-    const sources = [...exchangeNames].map(([exchange, exchangeName], index) => {
-      const nativeLast = prices[index];
-      return exchange === 'gatevia'
-        ? { exchange, exchangeName, nativeLast, nativeQuote: 'DOGE', quoteUsdt: doge, priceUsdt: nativeLast * doge }
-        : { exchange, exchangeName, nativeLast, nativeQuote: 'USDT', priceUsdt: nativeLast };
-    });
-    backfill.push({
-      timestamp: day + MARKET_HISTORY_DAY_SECONDS - 1,
-      price: sources.reduce((sum, source) => sum + source.priceUsdt, 0) / sources.length,
+async function activeReferenceHistoryEntries() {
+  const exchanges = ['nestex', 'gatevia', 'filodex', 'spotex'];
+  const historic = await persistedMarketHistoryEntries('yerb-reference-five');
+  const rebuilt = historic.flatMap(point => {
+    const sources = (point.sources || []).filter(source => exchanges.includes(source.exchange));
+    if (!exchanges.every(exchange => sources.some(source => source.exchange === exchange && source.priceUsdt > 0))) return [];
+    return [{
+      timestamp: point.timestamp,
+      price: sources.reduce((total, source) => total + source.priceUsdt, 0) / sources.length,
       sources
-    });
-  }
-  return marketHistory7d([...backfill, ...saved], null, 'USDT', 'Four-exchange daily history and snapshots');
+    }];
+  });
+  const current = await persistedMarketHistoryEntries('yerb-reference-active-four');
+  return [...new Map([...rebuilt, ...current].map(point => [point.timestamp, point])).values()]
+    .sort((a, b) => a.timestamp - b.timestamp);
 }
 
 async function gateviaMarketSummary(includeDetails = true) {
@@ -1880,79 +1858,6 @@ async function spotexMarketHistory(last) {
   const earlier = candles.length ? saved.filter(row => row.timestamp < candles[0].timestamp) : saved;
   return marketHistory7d([...earlier, ...candles], last, 'USDT',
     candles.length ? (earlier.length ? 'SpotEx hourly candles and explorer snapshots' : 'SpotEx hourly candle closes') : 'Explorer snapshots');
-}
-
-async function neoxexMarketSummary() {
-  const listing = {
-    ...spotexMarketListing(),
-    exchange: 'neoxex',
-    exchangeName: 'NeoxEX',
-    tickerId: 'YERB_USDT',
-    tradeUrl: 'https://neoxa.exchange/trade/YERB_USDT',
-    source: 'https://neoxa.exchange/api/exchange/ticker/YERB_USDT',
-    apiDocsUrl: 'https://neoxa.exchange/api-docs'
-  };
-  if (!config.markets.enabled) return listing;
-  return cached('market:neoxex:YERB_USDT', config.markets.cacheMs, async () => {
-    try {
-      const response = await fetch(listing.source, {
-        headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(config.markets.timeoutMs)
-      });
-      if (!response.ok) return listing;
-      const data = await response.json();
-      const ticker = data?.ticker;
-      const numeric = value => typeof value === 'number' || (typeof value === 'string' && value.trim())
-        ? marketNumber(value) : null;
-      const positive = value => numeric(value) > 0 ? numeric(value) : null;
-      const volume = value => numeric(value) >= 0 ? numeric(value) : null;
-      const last = positive(ticker?.lastPrice);
-      if (data?.success !== true || data.pair !== listing.tickerId || last === null) return listing;
-      return {
-        ...listing,
-        available: true,
-        status: 'live-api',
-        asOf: positive(ticker.computedAt) ?? Date.now(),
-        ticker: {
-          ...listing.ticker,
-          last,
-          change24hPct: numeric(ticker.changePercent),
-          high: positive(ticker.high24h),
-          low: positive(ticker.low24h),
-          bid: positive(ticker.bestBid),
-          ask: positive(ticker.bestAsk),
-          spread: volume(ticker.spread),
-          baseVolume: volume(ticker.volume24h),
-          quoteVolume: volume(ticker.quoteVolume24h)
-        }
-      };
-    } catch {
-      return listing;
-    }
-  });
-}
-
-async function neoxexMarketHistory(last) {
-  if (!config.markets.enabled) return null;
-  const candles = await cached('market:neoxex:candles:YERB_USDT', MARKET_HISTORY_CACHE_MS, async () => {
-    try {
-      const response = await fetch('https://neoxa.exchange/api/exchange/candles/YERB_USDT?interval=1h&limit=168', {
-        headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(config.markets.timeoutMs)
-      });
-      if (!response.ok) return [];
-      const data = await response.json();
-      if (data?.success !== true || data.pair !== 'YERB_USDT' || data.interval !== '1h' || !Array.isArray(data.candles)) return [];
-      return data.candles.slice(-168)
-        .filter(row => Number(row?.volume) > 0 && marketEpochSeconds(row?.time) > 0 && marketNumber(row?.close) > 0)
-        .map(row => ({ timestamp: row.time, price: row.close }));
-    } catch { return []; }
-  });
-  if (candles.length >= 2) return marketHistory7d(candles, last, 'USDT', 'NeoxEX hourly candle closes');
-  let saved = [];
-  try { saved = await persistedMarketHistoryEntries('neoxex'); } catch { /* The ticker still works without local history. */ }
-  return marketHistory7d(candles.length && !saved.length ? candles : saved, last, 'USDT',
-    candles.length && !saved.length ? 'NeoxEX hourly candle closes' : 'Explorer snapshots');
 }
 
 async function filodexMarketSummary() {
@@ -2222,7 +2127,6 @@ async function currentMarketSummaries(includeDetails) {
   const results = await Promise.allSettled([
     nestexMarketSummary(includeDetails),
     gateviaMarketSummary(includeDetails),
-    neoxexMarketSummary(),
     filodexMarketSummary(),
     spotexMarketSummary()
   ]);
@@ -2248,7 +2152,6 @@ async function snapshotMarketHistoryFromFeeds() {
   const results = await Promise.allSettled([
     nestexMarketSummary(),
     gateviaMarketSummary(),
-    neoxexMarketSummary(),
     filodexMarketSummary(),
     spotexMarketSummary()
   ]);
@@ -2808,15 +2711,15 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === '/api/markets') {
-    const [nestex, gatevia, neoxex, filodex, spotex] = await currentMarketSummaries(true);
-    const [history7d, filoHistory, spotHistory] = await Promise.all([
-      neoxexMarketHistory(neoxex.ticker.last), filodexMarketHistory(filodex.ticker.last),
+    const [nestex, gatevia, filodex, spotex] = await currentMarketSummaries(true);
+    const [filoHistory, spotHistory] = await Promise.all([
+      filodexMarketHistory(filodex.ticker.last),
       spotexMarketHistory(spotex.ticker.last)
     ]);
-    const marketRows = [nestex, gatevia, { ...spotex, history7d: spotHistory }, { ...neoxex, history7d }, { ...filodex, history7d: filoHistory }];
+    const marketRows = [nestex, gatevia, { ...spotex, history7d: spotHistory }, { ...filodex, history7d: filoHistory }];
     const reference = marketReferenceSummary(marketRows);
     const markets = marketRows.map(market => {
-      if (!['spotex', 'neoxex', 'filodex'].includes(market.exchange) || !market.available) return market;
+      if (!['spotex', 'filodex'].includes(market.exchange) || !market.available) return market;
       const last = marketNumber(market.ticker?.last);
       if (!(reference.supplyYerb > 0) || !(last > 0)) return market;
       return {
@@ -2829,8 +2732,8 @@ async function handleApi(req, res, url) {
       };
     });
     await recordMarketHistorySnapshot(markets);
-    const referenceEntries = await persistedMarketHistoryEntries('yerb-reference-five');
-    const referenceHistory7d = marketHistory7d(referenceEntries, null, 'USDT', 'Five-exchange reference snapshots');
+    const referenceEntries = await activeReferenceHistoryEntries();
+    const referenceHistory7d = marketHistory7d(referenceEntries, null, 'USDT', 'Four-exchange reference snapshots');
     return sendJson(res, 200, {
       referenceHistory7d,
       gateviaUsdtHistory: await gateviaUsdtHistory(),
@@ -2847,7 +2750,7 @@ async function handleApi(req, res, url) {
       }))),
       referenceHistory24h: referenceHistoryWindow(referenceEntries, 24),
       referenceHistory30d: referenceHistoryWindow(referenceEntries, 30 * 24),
-      referenceHistoryFour7d: referenceHistory7d.observedDays < 7 ? await fourExchangeHistory(markets) : null,
+      referenceHistoryFour7d: null,
       generatedAt: new Date().toISOString(),
       reference,
       markets

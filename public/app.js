@@ -341,7 +341,7 @@ function referencePriceChart(history, fourExchangeHistory, range) {
   const label = { "24h": "24-hour", "7d": "7-day", "30d": "30-day" }[range];
   const observed = data => (data?.sparkPoints || [])
     .filter(point => point.observed && Number.isFinite(point.price));
-  const mainPoints = observed(history).map(point => ({ ...point, exchangeCount: 5 }));
+  const mainPoints = observed(history).map(point => ({ ...point, exchangeCount: point.sources?.length || 4 }));
   const firstMain = mainPoints.length ? Math.min(...mainPoints.map(point => point.timestamp)) : Infinity;
   const earlierPoints = observed(fourExchangeHistory)
     .filter(point => point.timestamp < firstMain)
@@ -353,7 +353,7 @@ function referencePriceChart(history, fourExchangeHistory, range) {
   }];
   const title = railHeading('REFERENCE HISTORY', label + ' average YERB price', 'USDT');
   const legend = earlierPoints.length
-    ? '<p class="reference-chart-legend">Five exchanges · earlier points use four exchanges; Gatevia converted to USDT</p>'
+    ? '<p class="reference-chart-legend">Four exchanges · Gatevia converted to USDT</p>'
     : '';
   const prices = series.flatMap(line => line.points.map(point => point.price));
   if (!prices.length) return '<section class="ledger-section">' + title + legend +
@@ -376,8 +376,7 @@ function referencePriceChart(history, fourExchangeHistory, range) {
         const { price, conversion } = averageSourcePrices(source);
         return conversion ? [source.exchangeName + ': ' + price, conversion] : [source.exchangeName + ': ' + price];
       })
-      : ['Per-exchange prices unavailable for this point.', 'NestEx, Gatevia, NeoxEX, FiloDex' +
-        (point.exchangeCount === 5 ? ', SpotEx' : '')];
+      : ['Per-exchange prices unavailable for this point.', 'NestEx, Gatevia, FiloDex, SpotEx'];
     const time = new Date(point.timestamp * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     return '<option value="' + esc(pointKey(line, point)) + '" data-sources="' + esc(sources.join('\n')) +
       '" data-date="' + esc(time) + '" data-price="' + esc(marketPrice(point.price) + ' USDT') + '">' +
