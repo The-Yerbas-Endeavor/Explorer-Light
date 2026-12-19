@@ -538,8 +538,12 @@ async function renderMarkets() {
       ? 'LIVE API'
       : (market.status === 'external-live-market' ? 'TRADE LINK' : 'API OFFLINE');
 
+    const exchangeLogo = ['nestex', 'gatevia', 'spotex', 'filodex'].includes(market.exchange)
+      ? '<img class="market-exchange-logo" src="/exchanges/' + market.exchange + '.svg" width="28" height="28" alt="" aria-hidden="true">'
+      : '';
+
     return '<div class="market-matrix-row' + (hasLiveData ? '' : ' external-market') + '">' +
-      '<a class="market-exchange market-detail-link" href="' + esc(detailHref) + '"' + detailExternal + '><b>' + esc(market.exchangeName) + '</b><small>' + sourceLabel + '</small></a>' +
+      '<a class="market-exchange market-detail-link" href="' + esc(detailHref) + '"' + detailExternal + '>' + exchangeLogo + '<span class="market-exchange-label"><b>' + esc(market.exchangeName) + '</b><small>' + sourceLabel + '</small></span></a>' +
       '<a class="market-pair-link" href="' + esc(detailHref) + '"' + detailExternal + '>' + esc(market.pair) + '</a>' +
       '<span><small>LAST ' + esc(market.quote || '') + '</small>' + marketPrice(ticker.last) + '</span>' +
       '<span class="' + changeClass + '"><small>24H</small>' + marketPercent(ticker.change24hPct) + '</span>' +
