@@ -3094,6 +3094,8 @@ async function handleApi(req, res, url) {
 }
 
 const staticFiles = new Map([
+  ...['nestex', 'gatevia', 'spotex', 'filodex'].map(exchange =>
+    ['/exchanges/' + exchange + '.svg', ['exchanges/' + exchange + '.svg', 'image/svg+xml']]),
   ['/world-map.svg', ['world-map.svg', 'image/svg+xml']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
